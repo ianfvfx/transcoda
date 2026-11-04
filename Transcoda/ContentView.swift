@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var queue         = EncodingQueue()
     @StateObject private var presetStore   = PresetStore.shared
+    @ObservedObject private var whisperSetup = WhisperSetup.shared
     @EnvironmentObject private var launchURLs: LaunchURLs
 
     // The in-session, editable working copy. Selecting a preset (including
@@ -40,6 +41,12 @@ struct ContentView: View {
     @State private var autoFrameIORunForHours: String = ""
     @State private var autoFrameIOActive: Bool = false
     @State private var autoFrameIOStatusLines: [String] = []
+    // Only one file encodes at a time (the session is strictly serial), so a
+    // single progress bar suffices. Progress stays nil (indeterminate bar)
+    // until the first ffmpeg progress update, or throughout if the source's
+    // duration couldn't be probed.
+    @State private var autoFrameIOEncodingFilename: String? = nil
+    @State private var autoFrameIOEncodeProgress: Double? = nil
     @State private var autoFrameIOWatcher: AutoFrameIOWatcher? = nil
     @State private var autoFrameIOSession: AutoFrameIOSession? = nil
     @State private var autoFrameIORunForTimer: Timer? = nil
@@ -123,6 +130,11 @@ struct ContentView: View {
         // — the only requirement is that a template has actually been picked.
         if case .vidchecker(let templateId) = workingPreset.kind {
             return templateId != nil
+        }
+        // GIF's size cap is mandatory (it's the whole point of the preset) —
+        // unlike H.264, there's no "blank means unused" fallback.
+        if case .gif(let maxFileSizeMB) = workingPreset.kind {
+            guard PresetConfig.gifMaxBytes(maxFileSizeMB) != nil else { return false }
         }
         if case .structured(let settings) = workingPreset.kind, settings.codecFamily == .h264Mp4 {
             let maxSize = settings.maxFileSizeMB.trimmingCharacters(in: .whitespaces)
@@ -317,6 +329,13 @@ struct ContentView: View {
                         HStack {
                             Text("Queue").font(.headline)
                             Spacer()
+                            if let frameIOURL = queue.lastFrameIOURL {
+                                Button("Copy URL") { copyFrameIOURL(frameIOURL) }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .help("Copy the most recent Frame.io review link: \(frameIOURL)")
+                            }
                             if !completedOutputFilenames.isEmpty {
                                 Button("Copy filenames") { copyCompletedFilenames() }
                                     .buttonStyle(.plain)
@@ -460,32 +479,81 @@ struct ContentView: View {
                 launchURLs.urls = []
             }
         }
+        // Transcribe SRTs needs a one-time Python/Whisper setup — offer it as
+        // soon as the preset is chosen (and again if Transcribe is pressed
+        // without it; see startEncoding).
+        .onChange(of: workingPreset.id) {
+            if isTranscribePreset { _ = whisperSetup.ensureReady() }
+        }
+        .alert("Set up transcription?", isPresented: $whisperSetup.showPrompt) {
+            Button("Set Up Now") { whisperSetup.beginSetup() }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text("Transcribe SRTs needs a one-time setup on this Mac: Transcoda installs a private Python environment with Whisper into ~/Library/Application Support/Transcoda. It takes a few minutes and needs an internet connection.")
+        }
+        .sheet(isPresented: $whisperSetup.showProgress) {
+            WhisperSetupView(setup: whisperSetup)
+        }
     }
 
     // MARK: - AutoFrameIO status
 
+    private func formatElapsed(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        return total >= 60 ? "\(total / 60)m \(total % 60)s" : "\(total)s"
+    }
+
     private var autoFrameIOStatusBox: some View {
         GroupBox {
-            if autoFrameIOStatusLines.isEmpty {
-                Text("Not watching. Fill in the fields above and press Activate.")
-                    .foregroundStyle(.secondary)
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(.top, 30)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(autoFrameIOStatusLines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                if let encodingName = autoFrameIOEncodingFilename {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Encoding \(encodingName)")
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            if let progress = autoFrameIOEncodeProgress {
+                                Text("\(Int(progress * 100))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let progress = autoFrameIOEncodeProgress {
+                            ProgressView(value: progress)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 4)
+                    Divider()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if autoFrameIOStatusLines.isEmpty {
+                    Text("Not watching. Fill in the fields above and press Activate.")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.top, 30)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(autoFrameIOStatusLines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         } label: {
             HStack {
                 Circle()
@@ -565,6 +633,11 @@ struct ContentView: View {
             .map { $0.outputURL.lastPathComponent }
     }
 
+    private func copyFrameIOURL(_ url: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+    }
+
     private func copyCompletedFilenames() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(completedOutputFilenames.joined(separator: "\n"), forType: .string)
@@ -613,6 +686,22 @@ struct ContentView: View {
         session.onEvent = { event in
             DispatchQueue.main.async {
                 switch event {
+                case .encodeStarted(let filename):
+                    autoFrameIOEncodingFilename = filename
+                    autoFrameIOEncodeProgress = nil
+                    autoFrameIOStatusLines.append("Encoding started: \(filename)")
+                case .encodeProgress(let filename, let fraction):
+                    if autoFrameIOEncodingFilename == filename { autoFrameIOEncodeProgress = fraction }
+                case .sourceChanged(let filename):
+                    if autoFrameIOEncodingFilename == filename {
+                        autoFrameIOEncodingFilename = nil
+                        autoFrameIOEncodeProgress = nil
+                    }
+                    autoFrameIOStatusLines.append("\(filename) changed while it was being encoded (still being written) — discarded, will re-process once it settles")
+                case .encodeFinished(let filename, let seconds):
+                    autoFrameIOEncodingFilename = nil
+                    autoFrameIOEncodeProgress = nil
+                    autoFrameIOStatusLines.append("Encoding finished: \(filename) (\(formatElapsed(seconds)))")
                 case .uploaded(let filename, let destination):
                     autoFrameIOStatusLines.append("Uploaded \(filename) → \(destination)")
                 case .shared(let folderName, let url):
@@ -624,6 +713,10 @@ struct ContentView: View {
                 case .emailFailed(let folderName, let message):
                     autoFrameIOStatusLines.append("Share for '\(folderName)' created, but the email failed: \(message)")
                 case .failed(let filename, let message):
+                    if autoFrameIOEncodingFilename == filename {
+                        autoFrameIOEncodingFilename = nil
+                        autoFrameIOEncodeProgress = nil
+                    }
                     autoFrameIOStatusLines.append("Failed: \(filename) — \(message)")
                 }
             }
@@ -632,6 +725,10 @@ struct ContentView: View {
         let watcher = AutoFrameIOWatcher(watchRoot: watchPath, onDetected: { url in
             DispatchQueue.main.async {
                 autoFrameIOStatusLines.append("Detected \(url.lastPathComponent)")
+            }
+        }, onNote: { message in
+            DispatchQueue.main.async {
+                autoFrameIOStatusLines.append(message)
             }
         }, onStableFile: { url in
             session.handle(fileURL: url)
@@ -662,6 +759,10 @@ struct ContentView: View {
     }
 
     private func startEncoding() {
+        // Raises the "set up transcription?" prompt and stops here if the
+        // Whisper environment isn't installed yet.
+        if isTranscribePreset, !whisperSetup.ensureReady() { return }
+
         let outDir = useCustomOutput ? outputDirectory : nil
 
         queue.start(

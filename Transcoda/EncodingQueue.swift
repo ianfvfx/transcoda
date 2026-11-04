@@ -7,8 +7,19 @@ class EncodingQueue: ObservableObject {
     @Published var jobs: [EncodingJob] = []
     @Published var isRunning = false
 
+    // The most recent Frame.io review link created for an upload batch this
+    // session — nil until one exists. Deliberately survives Clear/Clear
+    // completed, since it's about the last upload, not what's in the queue.
+    @Published var lastFrameIOURL: String?
+
     private var currentProcess: Process?
     private let frameIOUploadManager = FrameIOUploadManager()
+
+    init() {
+        frameIOUploadManager.onReviewLinkCreated = { [weak self] url in
+            self?.lastFrameIOURL = url
+        }
+    }
 
     static let videoExtensions: Set<String> = ["mp4", "mov", "mxf", "avi", "mkv", "m4v", "mpg", "mpeg", "mts", "m2ts"]
     // Only relevant for Vidchecker, which can check audio-only deliverables
@@ -195,6 +206,10 @@ class EncodingQueue: ObservableObject {
             submitVidCheckerTask(job: job, templateId: templateId, completion: completion)
             return
         }
+        if case .gif(let maxFileSizeMB) = job.preset.kind {
+            encodeGIF(job: job, maxFileSizeMB: maxFileSizeMB, completion: completion)
+            return
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -262,6 +277,204 @@ class EncodingQueue: ObservableObject {
         }
     }
 
+    // MARK: - GIF (hard size cap)
+
+    // The gif encoder has no bitrate/quality target, so a size cap can only be
+    // met by shrinking the picture. Resolution is the ONLY thing varied —
+    // aspect ratio, source frame rate and the 256-colour palette never change.
+    //
+    // Each attempt is a full encode to a temp file, measured against the cap.
+    // The next width is predicted from the measured size (GIF size grows
+    // roughly with pixel count, so ~width^2; the exponent is re-fitted from
+    // the last two attempts) and aimed a little under the cap. The loop keeps
+    // the LARGEST width that fit, stops once that uses >=80% of the cap, once
+    // it's already at the maximum picture size, or once the bracket between
+    // "fits" and "too big" has converged — so a result is never needlessly
+    // tiny, and never over the cap. Only the winning attempt is moved into
+    // place; temp files are always cleaned up.
+    private static let gifMaxStartWidth = 1920   // never start (or end up) wider than this
+    private static let gifMinWidth      = 160
+    private static let gifMaxAttempts   = 8
+    private static let gifGoodEnoughFill = 0.80  // stop once a fit uses this much of the cap
+    private static let gifTargetFill     = 0.92  // aim here when predicting the next width
+
+    private func encodeGIF(job: EncodingJob, maxFileSizeMB: String, completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+
+            func finishFailed(_ message: String) {
+                DispatchQueue.main.async {
+                    job.status = .failed(message)
+                    job.statusDetail = nil
+                    if job.frameIOUploadEnabled { self.frameIOUploadManager.skipDueToEncodeFailure(job) }
+                    completion()
+                }
+            }
+
+            guard let limitBytes = PresetConfig.gifMaxBytes(maxFileSizeMB) else {
+                finishFailed("Set a valid Max File Size (MB) for GIF")
+                return
+            }
+            guard let geometry = PresetConfig.videoGeometry(job.inputURL) else {
+                finishFailed("Couldn't read the source video's resolution")
+                return
+            }
+            let duration = PresetConfig.duration(job.inputURL)
+            DispatchQueue.main.async { job.status = .encoding }
+
+            let fm = FileManager.default
+            let finalURL = job.outputURL
+            let outDir = finalURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+            let tempPrefix = ".\(finalURL.deletingPathExtension().lastPathComponent).transcoda-gif-"
+            func tempURL(_ attempt: Int) -> URL { outDir.appendingPathComponent("\(tempPrefix)\(attempt).tmp") }
+            struct Attempt { let actualWidth: Int; let bytes: Int64; let url: URL }
+            var best: Attempt?                 // largest width that fit under the cap
+            var smallestTooBig: Int?           // narrowest width that was still over it
+            var history: [(width: Double, bytes: Double)] = []
+            var tempsToClean: [URL] = []
+            // Runs on every exit path. The winner is moved out before success,
+            // so removing it here is then a harmless no-op; on any failure it
+            // (and every other temp) is deleted rather than left behind.
+            defer {
+                tempsToClean.forEach { try? fm.removeItem(at: $0) }
+                if let fit = best { try? fm.removeItem(at: fit.url) }
+            }
+
+            func evenDown(_ v: Double) -> Int { max(2, (Int(v) / 2) * 2) }
+            let startWidth = evenDown(Double(min(geometry.displayWidth, EncodingQueue.gifMaxStartWidth)))
+            let minWidth = min(EncodingQueue.gifMinWidth, startWidth)
+            var width = startWidth
+            let startTime = Date()
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .file
+
+            for attempt in 1...EncodingQueue.gifMaxAttempts {
+                let attemptWidth = width
+                DispatchQueue.main.async {
+                    job.progress = 0
+                    job.statusDetail = "Attempt \(attempt) · \(attemptWidth)px"
+                }
+
+                let tmp = tempURL(attempt)
+                tempsToClean.append(tmp)
+
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: ffmpegPath)
+                process.arguments = PresetConfig.gifArguments(
+                    input: job.inputURL.path,
+                    output: tmp.path,
+                    maxWidth: width,
+                    squarePixelCorrection: geometry.needsSquarePixelCorrection
+                )
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                let readStderr = EncodingQueue.attachStderrCapture(to: process)
+                self.currentProcess = process
+                pipe.fileHandleForReading.readabilityHandler = { handle in
+                    let text = String(data: handle.availableData, encoding: .utf8) ?? ""
+                    self.parseProgress(text: text, job: job, duration: duration, startTime: startTime)
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    finishFailed(error.localizedDescription)
+                    return
+                }
+                process.waitUntilExit()
+                pipe.fileHandleForReading.readabilityHandler = nil
+                let capturedStderr = readStderr()
+
+                guard process.terminationStatus == 0 else {
+                    let tail = EncodingQueue.lastLines(capturedStderr, count: 3)
+                    finishFailed(tail.isEmpty ? "Exit code \(process.terminationStatus)" : tail)
+                    return
+                }
+
+                let bytes = ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                // Measure the real output width rather than trusting the
+                // requested one — min(W,iw) may have kept it narrower.
+                let actualWidth = PresetConfig.videoGeometry(tmp)?.width ?? width
+                guard bytes > 0 else {
+                    finishFailed("ffmpeg produced an empty GIF")
+                    return
+                }
+                history.append((Double(actualWidth), Double(bytes)))
+
+                if bytes <= limitBytes {
+                    if best == nil || actualWidth > best!.actualWidth {
+                        if let previous = best { try? fm.removeItem(at: previous.url) }
+                        best = Attempt(actualWidth: actualWidth, bytes: bytes, url: tmp)
+                        tempsToClean.removeAll { $0 == tmp }   // keep it until it's moved into place
+                    }
+                } else {
+                    smallestTooBig = min(smallestTooBig ?? actualWidth, actualWidth)
+                }
+
+                // Stop conditions: a fit that already uses the budget well, or
+                // that can't get any bigger (already at the maximum picture size).
+                if let fit = best {
+                    if Double(fit.bytes) >= EncodingQueue.gifGoodEnoughFill * Double(limitBytes) { break }
+                    if fit.actualWidth >= startWidth { break }
+                }
+
+                // Predict the next width from the last measurement.
+                let last = history[history.count - 1]
+                var exponent = 2.0
+                if history.count >= 2 {
+                    let previous = history[history.count - 2]
+                    if previous.width != last.width, previous.bytes > 0, last.bytes > 0 {
+                        let fitted = log(last.bytes / previous.bytes) / log(last.width / previous.width)
+                        if fitted.isFinite { exponent = min(max(fitted, 1.0), 2.5) }
+                    }
+                }
+                let target = EncodingQueue.gifTargetFill * Double(limitBytes)
+                var next = last.width * pow(target / last.bytes, 1.0 / exponent)
+
+                // Stay strictly inside what's still unexplored: wider than the
+                // best fit so far, narrower than the narrowest failure.
+                let lower = Double(best?.actualWidth ?? 0)
+                if let tooBig = smallestTooBig {
+                    let upper = Double(tooBig)
+                    if upper - lower <= max(4, 0.03 * lower), best != nil { break }   // converged
+                    if next <= lower + 2 || next >= upper - 2 { next = (lower + upper) / 2 }
+                }
+
+                var nextWidth = evenDown(next)
+                nextWidth = min(max(nextWidth, minWidth), startWidth)
+                if best == nil, actualWidth <= minWidth { break }      // nowhere smaller to go
+                if nextWidth == width { break }                         // no change left to try
+                width = nextWidth
+            }
+
+            guard let winner = best else {
+                let smallest = history.min { $0.width < $1.width }
+                let detail = smallest.map { " Smallest attempt was \(Int($0.width))px at \(formatter.string(fromByteCount: Int64($0.bytes)))." } ?? ""
+                finishFailed("Couldn't get 0.1 MB under the \(maxFileSizeMB) MB limit.\(detail) Try a larger limit or a shorter clip.")
+                return
+            }
+
+            do {
+                if fm.fileExists(atPath: finalURL.path) { try fm.removeItem(at: finalURL) }
+                try fm.moveItem(at: winner.url, to: finalURL)
+            } catch {
+                try? fm.removeItem(at: winner.url)
+                finishFailed("Couldn't write the GIF: \(error.localizedDescription)")
+                return
+            }
+
+            DispatchQueue.main.async {
+                job.status = .complete
+                job.progress = 1.0
+                job.statusDetail = "\(winner.actualWidth)px · \(formatter.string(fromByteCount: winner.bytes))"
+                if job.frameIOUploadEnabled { self.frameIOUploadManager.enqueue(job) }
+                completion()
+            }
+        }
+    }
+
     // No ffmpeg involved at all — runs the bundled transcribeSRTs.py against
     // the external Whisper Python environment to produce an .srt from the
     // source file's audio. No stdout progress channel like ffmpeg's
@@ -297,9 +510,9 @@ class EncodingQueue: ObservableObject {
                 try process.run()
             } catch {
                 // Most likely cause: the whisper-env venv hasn't been set up
-                // yet on this machine — see setup_transcoda_whisper.command.
+                // yet on this machine — see WhisperSetup.
                 DispatchQueue.main.async {
-                    job.status = .failed("Couldn't launch transcription environment — has setup_transcoda_whisper.command been run on this Mac? (\(error.localizedDescription))")
+                    job.status = .failed("Couldn't launch transcription environment — select Transcribe SRTs and choose Set Up… to install it (\(error.localizedDescription))")
                 }
                 completion()
                 return

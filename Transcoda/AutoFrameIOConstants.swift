@@ -28,6 +28,7 @@ enum AutoFrameIOConstants {
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             "-movflags", "+faststart",
             "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+            "-progress", "pipe:1",
             output,
         ]
     }
@@ -47,8 +48,16 @@ enum AutoFrameIOConstants {
     // How long to wait after a file is first seen before checking whether
     // it has finished writing.
     static let ingestDelaySeconds: TimeInterval = 5
-    static let stabilityChecks = 6
+    // How often a file that's still being written is re-checked.
     static let stabilityIntervalSeconds: TimeInterval = 5
+    // Log "Waiting for <file> to finish writing…" once a file has been pending
+    // this long (a quick copy never gets there).
+    static let waitingAnnounceSeconds: TimeInterval = 30
+    // A video whose size has stopped changing but that ffprobe STILL can't
+    // read (an unfinished QuickTime has no moov atom yet) is given up on after
+    // this long without growing. A file that keeps growing is waited on for
+    // as long as it takes — exports can run for many minutes.
+    static let unreadableGiveUpSeconds: TimeInterval = 600
 
     // MARK: - Email
 

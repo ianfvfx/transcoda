@@ -33,6 +33,11 @@ class EncodingJob: ObservableObject, Identifiable {
     @Published var elapsedSeconds: Double = 0
     @Published var fps: Double        = 0
 
+    // Optional extra line shown under the status — used by size-capped GIF
+    // encodes to say which attempt/width is running, then the final width and
+    // size. nil for every other kind of job.
+    @Published var statusDetail: String? = nil
+
     // Fetched once via ffprobe right after the job is queued (see EncodingQueue.add),
     // independent of preset/settings — used to estimate output file size before
     // encoding starts.

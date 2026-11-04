@@ -4,9 +4,9 @@ let ffmpegPath  = "/Applications/ffmpeg"
 let ffprobePath = "/Applications/ffprobe"
 
 // External, like ffmpeg/ffprobe — a dedicated Python virtual environment set
-// up once per user account via the bundled setup_transcoda_whisper.command
-// script, keeping faster-whisper/ctranslate2 fully isolated from whatever
-// else is on the machine's Python installation.
+// up once per user account (WhisperSetup offers to do it in-app the first time
+// Transcribe SRTs is used), keeping faster-whisper/ctranslate2 fully isolated
+// from whatever else is on the machine's Python installation.
 let transcribePythonPath = NSHomeDirectory() + "/Library/Application Support/Transcoda/whisper-env/bin/python3"
 
 // Bundled inside the app itself (unlike the Python environment) since it's a
@@ -274,6 +274,80 @@ enum PresetConfig {
         return newPreset
     }
 
+    // MARK: - GIF
+    //
+    // One attempt of the GIF encode. Frame rate is deliberately never touched
+    // (no fps filter — the gif muxer keeps the source's timing, verified
+    // frame-for-frame), the palette is always a full 256 colours built from
+    // the whole clip, and the width is the ONLY thing EncodingQueue.encodeGIF
+    // varies between attempts. `maxWidth` nil means "show a placeholder" for
+    // the preview string. min(W,iw) means a source narrower than W is never
+    // upscaled; -2 keeps the aspect ratio (height rounded to even). The
+    // expression is single-quoted because its comma would otherwise be read
+    // as a filter separator.
+    //
+    // `squarePixelCorrection` first widens anamorphic sources (non-square
+    // pixels, e.g. 720x576 16:9) to their true display shape, since GIF can't
+    // carry a pixel aspect ratio and would otherwise play back squashed.
+    static func gifArguments(input: String, output: String, maxWidth: Int?, squarePixelCorrection: Bool, reportProgress: Bool = true) -> [String] {
+        let width = maxWidth.map(String.init) ?? "<width>"
+        let sarStep = squarePixelCorrection ? "scale=trunc(iw*sar/2)*2:ih,setsar=1," : ""
+        let filter = sarStep
+            + "scale='min(\(width),iw)':-2:flags=lanczos,"
+            + "split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
+            + "[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
+        var args = ["-y", "-i", input, "-an", "-vf", filter, "-loop", "0", "-f", "gif"]
+        if reportProgress { args += ["-progress", "pipe:1"] }
+        args.append(output)
+        return args
+    }
+
+    // The GIF must finish this far BELOW the stated Max File Size, so the
+    // result always clears a limit that's counted slightly differently
+    // elsewhere (uploader/platform rounding, MB vs MiB).
+    static let gifSizeMarginMB = 0.1
+
+    // Decimal MB (1 MB = 1,000,000 bytes), matching Max File Size on the
+    // H.264 preset and Finder's own file sizes. Returns the EFFECTIVE cap in
+    // bytes — the stated size minus gifSizeMarginMB — checked against the
+    // real measured file size. nil unless the field is a valid number big
+    // enough to leave a positive cap after the margin.
+    static func gifMaxBytes(_ maxFileSizeMB: String) -> Int64? {
+        let trimmed = maxFileSizeMB.trimmingCharacters(in: .whitespaces)
+        guard let mb = Double(trimmed), mb > gifSizeMarginMB else { return nil }
+        return Int64((mb - gifSizeMarginMB) * 1_000_000)
+    }
+
+    struct VideoGeometry {
+        let width: Int
+        let height: Int
+        // Display shape correction: sample aspect ratio as a single number
+        // (1.0 for square pixels, or when unknown).
+        let sar: Double
+        var needsSquarePixelCorrection: Bool { abs(sar - 1.0) > 0.001 }
+        // Width the picture actually shows at, accounting for non-square pixels.
+        var displayWidth: Int { max(2, Int((Double(width) * sar).rounded())) }
+    }
+
+    static func videoGeometry(_ url: URL) -> VideoGeometry? {
+        guard let raw = runProbe([
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,sample_aspect_ratio",
+            "-of", "csv=p=0",
+            url.path
+        ]) else { return nil }
+
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 else { return nil }
+
+        var sar = 1.0
+        if parts.count >= 3 {
+            let ratio = parts[2].split(separator: ":").compactMap { Double($0) }
+            if ratio.count == 2, ratio[0] > 0, ratio[1] > 0 { sar = ratio[0] / ratio[1] }
+        }
+        return VideoGeometry(width: w, height: h, sar: sar)
+    }
+
     // MARK: - Unified argument builder
     //
     // Single source of truth used both for the real ffmpeg invocation (EncodingQueue)
@@ -291,6 +365,10 @@ enum PresetConfig {
             return structuredArguments(settings: settings, inputURL: inputURL, input: input, output: output, soundlayAudioURL: soundlayAudioURL)
         case .advanced(let rawTemplate):
             return tokenize(rawTemplate, input: input, output: output)
+        case .gif:
+            // Preview only ("FFmpeg Parameters" box) — the real encode calls
+            // gifArguments directly with each attempt's actual width.
+            return gifArguments(input: input, output: output, maxWidth: nil, squarePixelCorrection: false, reportProgress: false)
         case .transcribe, .vidchecker, .autoFrameIO:
             // Never actually invoked in practice — EncodingQueue and
             // previewString both branch on preset.kind before reaching here,

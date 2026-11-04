@@ -78,13 +78,22 @@ enum BuiltInPresets {
         kind: .advanced(rawTemplate: """
         -y -i {input} -filter_complex [0:a]channelsplit=channel_layout=stereo[left][right] \
         -map 0:v:0 -map [left] -c:a:0 pcm_s24le -ac:0 1 -map [right] -c:a:1 pcm_s24le -ac:1 1 \
-        -vf yadif=mode=1:parity=1,setfield=tff,format=yuv422p -c:v mpeg2video -pix_fmt yuv422p \
+        -vf setfield=tff,format=yuv422p -c:v mpeg2video -pix_fmt yuv422p \
         -b:v 50000k -minrate 50000k -maxrate 50000k -bufsize 36408333 \
         -r 25 -s 1920x1080 -aspect 16:9 -flags +ildct+ilme -dc 10 -sc_threshold 1000000000 \
         -g 12 -bf 2 -f mxf -progress pipe:1 {output}
         """),
         outputExtension: "mxf",
         outputSuffix: "_PEACH"
+    )
+
+    static let gif = Preset(
+        id: UUID(uuidString: "8F2C1A00-0001-4000-8000-00000000000A")!,
+        name: "GIF",
+        origin: .builtIn,
+        kind: .gif(maxFileSizeMB: ""),
+        outputExtension: "gif",
+        outputSuffix: ""
     )
 
     static let transcribeSRTs = Preset(
@@ -114,5 +123,5 @@ enum BuiltInPresets {
         outputSuffix: ""
     )
 
-    static let all: [Preset] = [mp4, proRes, clearcastMP4, clearcastProRes, extremeReach, peach, transcribeSRTs, vidChecker, autoFrameIO]
+    static let all: [Preset] = [mp4, proRes, clearcastMP4, clearcastProRes, extremeReach, peach, gif, transcribeSRTs, vidChecker, autoFrameIO]
 }

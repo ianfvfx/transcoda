@@ -48,6 +48,10 @@ final class AutoFrameIOSession {
     }
 
     enum Event {
+        case encodeStarted(filename: String)
+        case encodeProgress(filename: String, fraction: Double)
+        case encodeFinished(filename: String, seconds: TimeInterval)
+        case sourceChanged(filename: String)
         case uploaded(filename: String, destination: String)
         case shared(folderName: String, url: String)
         case shareFailed(folderName: String, message: String)
@@ -55,6 +59,10 @@ final class AutoFrameIOSession {
         case emailFailed(folderName: String, message: String)
         case failed(filename: String, message: String)
     }
+
+    // Thrown by encode() when the source file changed while ffmpeg was
+    // reading it — i.e. it was still being written, so the output is partial.
+    private struct SourceChangedDuringEncode: Error {}
 
     private let config: Config
     private let workQueue = DispatchQueue(label: "autoframeio.session", qos: .utility)
@@ -107,6 +115,13 @@ final class AutoFrameIOSession {
             do {
                 try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
                 try encode(source: source, destination: outputURL)
+            } catch is SourceChangedDuringEncode {
+                // Nothing is uploaded or shared from a partial encode. The
+                // watcher recorded the source's stat when it handed the file
+                // over, so this change makes it re-detect the file and send it
+                // back through once it has settled.
+                onEvent?(.sourceChanged(filename: source.lastPathComponent))
+                return
             } catch {
                 onEvent?(.failed(filename: source.lastPathComponent, message: error.localizedDescription))
                 return
@@ -167,19 +182,89 @@ final class AutoFrameIOSession {
 
     // MARK: - Encoding
 
+    // Reports start/progress/finish via onEvent. Both ffmpeg pipes are drained
+    // as it runs — stdout carries the `-progress` key=value stream, and stderr
+    // (ffmpeg's verbose stats) would otherwise eventually fill its pipe buffer
+    // and block ffmpeg forever on a long encode.
     private func encode(source: URL, destination: URL) throws {
+        let filename = source.lastPathComponent
+        let duration = PresetConfig.duration(source)
+        let startTime = Date()
+        let fingerprintBefore = Self.fingerprint(source)
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: ffmpegPath)
         process.arguments = AutoFrameIOConstants.ffmpegArguments(input: source.path, output: destination.path)
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let stderrQueue = DispatchQueue(label: "autoframeio.encode.stderr")
+        var stderrTail = ""
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            stderrQueue.sync { stderrTail = String((stderrTail + text).suffix(2000)) }
+        }
+
+        var lastReported = 0.0
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, duration > 0, let text = String(data: data, encoding: .utf8) else { return }
+            let latestMicros = text
+                .components(separatedBy: "\n")
+                .compactMap { line -> Double? in
+                    guard line.hasPrefix("out_time_us=") else { return nil }
+                    return Double(line.dropFirst("out_time_us=".count))
+                }
+                .last
+            guard let micros = latestMicros else { return }
+            let fraction = min(max(micros / 1_000_000 / duration, 0), 1)
+            // ffmpeg emits several updates a second — only surface whole-percent steps.
+            if fraction - lastReported >= 0.01 {
+                lastReported = fraction
+                self?.onEvent?(.encodeProgress(filename: filename, fraction: fraction))
+            }
+        }
+
+        onEvent?(.encodeStarted(filename: filename))
         try process.run()
         process.waitUntilExit()
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+
         guard process.terminationStatus == 0, FileManager.default.fileExists(atPath: destination.path) else {
+            let tail = stderrQueue.sync { stderrTail }
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .suffix(4)
+                .joined(separator: " — ")
             throw NSError(domain: "AutoFrameIO", code: Int(process.terminationStatus), userInfo: [
-                NSLocalizedDescriptionKey: "ffmpeg failed encoding \(source.lastPathComponent) (exit code \(process.terminationStatus))"
+                NSLocalizedDescriptionKey: "ffmpeg failed encoding \(filename) (exit code \(process.terminationStatus))"
+                    + (tail.isEmpty ? "" : ": \(tail)")
             ])
         }
+
+        // If the source changed while ffmpeg was reading it, it was still being
+        // written and this encode is partial — discard it rather than upload it.
+        if fingerprintBefore != Self.fingerprint(source) {
+            try? FileManager.default.removeItem(at: destination)
+            throw SourceChangedDuringEncode()
+        }
+        onEvent?(.encodeFinished(filename: filename, seconds: Date().timeIntervalSince(startTime)))
+    }
+
+    // Fresh stat each call — NOT URL.resourceValues, which caches on the URL
+    // object (the same instance the watcher already read), so a before/after
+    // comparison would always match and never notice the file changing.
+    private static func fingerprint(_ url: URL) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size)|\(modified)"
     }
 
     // MARK: - Frame.io folder mirroring (blocking wrappers)

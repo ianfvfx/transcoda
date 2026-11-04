@@ -20,6 +20,10 @@ final class FrameIOUploadManager {
         let rootFolderID: String
     }
 
+    // Called on the main thread with each batch's review link once it's been
+    // created — EncodingQueue remembers the latest for the Copy URL button.
+    var onReviewLinkCreated: ((String) -> Void)?
+
     private var batches: [UUID: Batch] = [:]       // keyed by an internal batch ID, NOT the human-readable timestamp (which could collide across two back-to-back Encode presses within the same minute)
     private var jobToBatchKey: [UUID: UUID] = [:]
     private var uploadFIFO: [EncodingJob] = []
@@ -232,6 +236,7 @@ final class FrameIOUploadManager {
                 case .success(let share):
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(share.shortURL, forType: .string)
+                    self.onReviewLinkCreated?(share.shortURL)
                     Self.notifyReviewLinkReady(share.shortURL)
                 case .failure(let error):
                     Self.notifyReviewLinkFailed(error.localizedDescription)

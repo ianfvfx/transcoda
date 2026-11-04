@@ -48,6 +48,10 @@ struct EncodeOptionsView: View {
     @State private var autoFrameIOAvailableProjects: [FrameIOProjectOption] = []
     @State private var autoFrameIOAuthBusy = false
 
+    // Observed so the Transcribe SRTs "not set up yet" notice updates the
+    // moment setup finishes.
+    @ObservedObject private var whisperSetup = WhisperSetup.shared
+
     // Transient VidChecker UI state — fetched once per session the first
     // time the VidChecker preset is selected (no auth step, unlike Frame.io,
     // so there's no reason to defer it to a checkbox tick).
@@ -118,6 +122,8 @@ struct EncodeOptionsView: View {
                     vidCheckerTemplateRow
                 case .autoFrameIO:
                     autoFrameIOConfigRows
+                case .gif:
+                    gifOptionsRows
                 }
 
                 // VidChecker and AutoFrameIO have no output settings at all —
@@ -345,11 +351,25 @@ struct EncodeOptionsView: View {
     // MARK: - Transcribe SRTs note
 
     private var transcribeNote: some View {
-        HStack {
-            Image(systemName: "waveform")
-                .foregroundStyle(.tertiary)
-            Text("Generates an SRT subtitle file from each source file's audio — no video is encoded.")
-                .font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "waveform")
+                    .foregroundStyle(.tertiary)
+                Text("Generates an SRT subtitle file from each source file's audio — no video is encoded.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if !whisperSetup.isInstalled {
+                HStack(spacing: 8) {
+                    Label("Transcription isn't set up on this Mac yet.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button(whisperSetup.state == .running ? "View Progress" : "Set Up…") {
+                        whisperSetup.beginSetup()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
         }
         .padding(.vertical, 4)
     }
@@ -622,7 +642,7 @@ struct EncodeOptionsView: View {
     private var videoEncodePresets: [Preset] {
         presetStore.builtIns.filter {
             switch $0.kind {
-            case .structured, .advanced: return true
+            case .structured, .advanced, .gif: return true
             case .transcribe, .vidchecker, .autoFrameIO: return false
             }
         }
@@ -632,8 +652,43 @@ struct EncodeOptionsView: View {
         presetStore.builtIns.filter {
             switch $0.kind {
             case .transcribe, .vidchecker, .autoFrameIO: return true
-            case .structured, .advanced: return false
+            case .structured, .advanced, .gif: return false
             }
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: - GIF
+
+    private var gifMaxSizeBinding: Binding<String> {
+        Binding(
+            get: {
+                if case .gif(let maxFileSizeMB) = workingPreset.kind { return maxFileSizeMB }
+                return ""
+            },
+            set: { workingPreset.kind = .gif(maxFileSizeMB: $0) }
+        )
+    }
+
+    private var gifOptionsRows: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            optionRow("Max File Size") {
+                HStack(spacing: 4) {
+                    TextField("", text: gifMaxSizeBinding)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 70)
+                    Text("MB").foregroundStyle(.secondary).font(.callout)
+                    if PresetConfig.gifMaxBytes(gifMaxSizeBinding.wrappedValue) == nil {
+                        Text("Required")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            Text("If the first encode is too big, Transcoda re-encodes at a smaller resolution (same aspect ratio) until it fits, keeping the largest size that does. Frame rate stays as the source and the palette is a full 256 colours.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

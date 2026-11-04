@@ -194,6 +194,14 @@ enum PresetKind: Codable, Equatable {
     // transient ContentView session state, not here, since there's only
     // ever one active watch — see AutoFrameIOSession.
     case autoFrameIO
+    // Animated GIF with a hard size cap. Deliberately not a StructuredSettings
+    // codec family: the gif encoder has no bitrate/quality target, so the cap
+    // can only be met by shrinking the picture (re-encoding at a smaller width
+    // until it fits — see EncodingQueue.encodeGIF), and frame rate/palette are
+    // fixed (source rate, 256 colours). Max File Size (MB, decimal, matching
+    // StructuredSettings.maxFileSizeMB) is the only setting. Must be a valid
+    // positive number — ContentView.optionsValid gates Encode on it.
+    case gif(maxFileSizeMB: String)
 }
 
 // MARK: - Preset

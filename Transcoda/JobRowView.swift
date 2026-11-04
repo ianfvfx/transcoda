@@ -50,6 +50,12 @@ struct JobRowView: View {
                         .font(.caption)
                         .foregroundStyle(statusColor)
 
+                    if let detail = job.statusDetail, job.status != .waiting {
+                        Text(detail)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
                     if job.status == .encoding, job.fps > 0 {
                         Text(String(format: "%.1f fps", job.fps))
                             .font(.system(.caption2, design: .monospaced))

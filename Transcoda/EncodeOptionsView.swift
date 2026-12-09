@@ -12,6 +12,10 @@ struct EncodeOptionsView: View {
     @Binding var soundlayEnabled: Bool
     @Binding var soundlayAudioURL: URL?
     @Binding var soundlayAudioDuration: Double?
+    // Session-only hand-edited ffmpeg command (nil = generate from settings).
+    // Lives in ContentView so it reaches the queue; cleared whenever the
+    // preset changes or is reselected/discarded.
+    @Binding var commandOverride: String?
     // AutoFrameIO session config — lives in ContentView (like the output
     // location fields) since there's only ever one active watch. Fields are
     // disabled while a watch is running; Activate/Deactivate itself lives in
@@ -32,6 +36,7 @@ struct EncodeOptionsView: View {
     @State private var errorMessage: String?
     @State private var showCustomResolutionFields = false
     @State private var showCustomFramerateField = false
+    @State private var showPlaceholderHelp = false
 
     // Transient Frame.io UI state — the project list is re-fetched each time
     // the checkbox is ticked on, so it doesn't need to live in ContentView.
@@ -85,6 +90,7 @@ struct EncodeOptionsView: View {
             Text(frameIOErrorMessage ?? "")
         }
         .onChange(of: workingPreset.id) {
+            commandOverride = nil
             if case .structured(let settings) = workingPreset.kind {
                 showCustomResolutionFields = !settings.customWidth.isEmpty && !settings.customHeight.isEmpty
                 showCustomFramerateField = !settings.customFramerate.isEmpty
@@ -160,6 +166,7 @@ struct EncodeOptionsView: View {
             get: { workingPreset.id },
             set: { newId in
                 if let canonical = presetStore.canonicalCopy(for: newId) {
+                    commandOverride = nil
                     workingPreset = canonical
                     // Transcribe SRTs only exposes folder location — File
                     // Name/Suffix are hidden for it, so clear any leftover
@@ -982,22 +989,118 @@ struct EncodeOptionsView: View {
 
     // MARK: - FFmpeg preview
 
+    private var isStructuredPreset: Bool {
+        if case .structured = workingPreset.kind { return true }
+        return false
+    }
+
     private var ffmpegPreviewBox: some View {
         GroupBox {
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(previewString)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
+            if commandOverride != nil, isStructuredPreset {
+                commandOverrideEditor
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(previewString)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                }
             }
         } label: {
-            Label(
-                isTranscribePreset ? "Transcribe Command" : "FFmpeg Parameters",
-                systemImage: isTranscribePreset ? "waveform" : "terminal"
-            )
-            .font(.headline)
+            HStack {
+                Label(
+                    isTranscribePreset ? "Transcribe Command" : "FFmpeg Parameters",
+                    systemImage: isTranscribePreset ? "waveform" : "terminal"
+                )
+                .font(.headline)
+
+                Spacer()
+
+                // Only standard (structured) encodes can be hand-edited — GIF,
+                // Transcribe and Advanced presets run their own pipelines or
+                // already have a raw-template editor.
+                if isStructuredPreset {
+                    if commandOverride != nil {
+                        Button("Reset to Settings") { commandOverride = nil }
+                            .controlSize(.small)
+                    } else {
+                        Button("Edit") {
+                            commandOverride = PresetConfig.commandTemplate(
+                                for: workingPreset,
+                                soundlayAudioURL: soundlayEnabled ? soundlayAudioURL : nil
+                            )
+                        }
+                        .controlSize(.small)
+                        .help("Edit the ffmpeg command directly — it then replaces the settings above for this session")
+                    }
+                }
+            }
+        }
+    }
+
+    private var commandOverrideEditor: some View {
+        let text = commandOverride ?? ""
+        let missingPlaceholders = !text.contains("{input}") || !text.contains("{output}")
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "pencil.circle.fill")
+                    .foregroundStyle(.orange)
+                Text("Custom command — the settings above no longer affect the encode. Output folder, file name and format still apply. Resets when you change preset.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Placeholders") { showPlaceholderHelp.toggle() }
+                    .controlSize(.small)
+                    .popover(isPresented: $showPlaceholderHelp, arrowEdge: .bottom) { placeholderHelp }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            TextEditor(text: Binding(get: { commandOverride ?? "" }, set: { commandOverride = $0 }))
+                .font(.system(.caption, design: .monospaced))
+                .autocorrectionDisabled()
+                .frame(minHeight: 110, maxHeight: 220)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color(NSColor.separatorColor), lineWidth: 1)
+                )
+
+            if missingPlaceholders {
+                Label("The command needs both {input} and {output} — Encode is disabled until it has them.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var placeholderHelp: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Per-file placeholders").font(.headline)
+            Text("Filled in separately for every file in the batch. Everything else is used exactly as typed.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Group {
+                placeholderRow("{input}  {output}", "that file's source and destination paths")
+                placeholderRow("{bitrate}", "that file's video bitrate, e.g. 18M — or the one calculated from Max File Size and its duration")
+                placeholderRow("{vf}", "that file's filter chain (field order tag + resize). If empty, the whole -vf flag is dropped. Add filters with -vf \"{vf},eq=brightness=0.05\"")
+                placeholderRow("{scan_flags}", "-flags +ildct+ilme for an interlaced file, otherwise nothing")
+                placeholderRow("{timecode}", "the shifted -timecode when Trim Start is used, otherwise nothing")
+                placeholderRow("{soundlay_map}", "Soundlay's end-aligned audio mapping")
+            }
+            Text("Use single or double quotes around anything containing spaces. -progress is added automatically.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 420)
+    }
+
+    private func placeholderRow(_ token: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(token).font(.system(.caption, design: .monospaced)).bold()
+            Text(detail).font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -1056,6 +1159,7 @@ struct EncodeOptionsView: View {
     }
 
     private func discardEdits() {
+        commandOverride = nil
         if let canonical = presetStore.canonicalCopy(for: workingPreset.id) {
             workingPreset = canonical
         }

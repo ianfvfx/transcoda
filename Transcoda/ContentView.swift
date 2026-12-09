@@ -29,6 +29,9 @@ struct ContentView: View {
     // is picked, since only ContentView has the queued job's own duration to
     // compare it against.
     @State private var soundlayEnabled: Bool = false
+    // Hand-edited ffmpeg command for this session (nil = use the settings).
+    // Cleared when the preset changes — see EncodeOptionsView.
+    @State private var commandOverride: String? = nil
     @State private var soundlayAudioURL: URL? = nil
     @State private var soundlayAudioDuration: Double? = nil
 
@@ -154,6 +157,9 @@ struct ContentView: View {
                 }
             }
         }
+        if let commandOverride, case .structured = workingPreset.kind {
+            guard commandOverride.contains("{input}"), commandOverride.contains("{output}") else { return false }
+        }
         if customResolutionInvalid { return false }
         if customFramerateInvalid { return false }
         if useCustomOutput && outputDirectory == nil { return false }
@@ -259,6 +265,7 @@ struct ContentView: View {
             soundlayEnabled: $soundlayEnabled,
             soundlayAudioURL: $soundlayAudioURL,
             soundlayAudioDuration: $soundlayAudioDuration,
+            commandOverride: $commandOverride,
             autoFrameIOWatchPath: $autoFrameIOWatchPath,
             autoFrameIOProject: $autoFrameIOProject,
             autoFrameIOEmails: $autoFrameIOEmails,
@@ -655,6 +662,7 @@ struct ContentView: View {
         soundlayEnabled   = false
         soundlayAudioURL  = nil
         soundlayAudioDuration = nil
+        commandOverride   = nil
         queue.clear()
 
         // Never clear these while a watch is running — Activate keeps using
@@ -771,7 +779,8 @@ struct ContentView: View {
             outputFileName: outputFileName.trimmingCharacters(in: .whitespaces),
             outputSuffix: outputSuffix.trimmingCharacters(in: .whitespaces),
             frameIOProject: frameIOProject,
-            soundlayAudioURL: soundlayEnabled ? soundlayAudioURL : nil
+            soundlayAudioURL: soundlayEnabled ? soundlayAudioURL : nil,
+            commandOverride: commandOverride
         )
     }
 }

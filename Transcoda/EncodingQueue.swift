@@ -94,7 +94,8 @@ class EncodingQueue: ObservableObject {
                outputFileName: String,
                outputSuffix: String,
                frameIOProject: FrameIOProjectOption? = nil,
-               soundlayAudioURL: URL? = nil) {
+               soundlayAudioURL: URL? = nil,
+               commandOverride: String? = nil) {
         guard !isRunning else { return }
 
         let batchID = UUID()
@@ -108,6 +109,7 @@ class EncodingQueue: ObservableObject {
             job.customFileName  = outputFileName
             job.customSuffix    = outputSuffix
             job.soundlayAudioURL = soundlayAudioURL
+            job.commandOverride  = commandOverride
 
             job.frameIOUploadEnabled = frameIOProject != nil
             job.frameIOAccountID     = frameIOProject?.accountID
@@ -233,7 +235,8 @@ class EncodingQueue: ObservableObject {
                 inputURL: job.inputURL,
                 input: job.inputURL.path,
                 output: job.outputURL.path,
-                soundlayAudioURL: job.soundlayAudioURL
+                soundlayAudioURL: job.soundlayAudioURL,
+                commandOverride: job.commandOverride
             )
 
             let pipe = Pipe()
@@ -250,7 +253,9 @@ class EncodingQueue: ObservableObject {
             do {
                 try process.run()
             } catch {
+                let log = EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: nil, launchError: error.localizedDescription, stderr: "")
                 DispatchQueue.main.async {
+                    job.failureLog = log
                     job.status = .failed(error.localizedDescription)
                     if job.frameIOUploadEnabled { self.frameIOUploadManager.skipDueToEncodeFailure(job) }
                 }
@@ -269,6 +274,7 @@ class EncodingQueue: ObservableObject {
                     if job.frameIOUploadEnabled { self.frameIOUploadManager.enqueue(job) }
                 } else {
                     let tail = EncodingQueue.lastLines(capturedStderr, count: 3)
+                    job.failureLog = EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: process.terminationStatus, launchError: nil, stderr: capturedStderr)
                     job.status = .failed(tail.isEmpty ? "Exit code \(process.terminationStatus)" : tail)
                     if job.frameIOUploadEnabled { self.frameIOUploadManager.skipDueToEncodeFailure(job) }
                 }
@@ -302,8 +308,9 @@ class EncodingQueue: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
-            func finishFailed(_ message: String) {
+            func finishFailed(_ message: String, log: String? = nil) {
                 DispatchQueue.main.async {
+                    job.failureLog = log
                     job.status = .failed(message)
                     job.statusDetail = nil
                     if job.frameIOUploadEnabled { self.frameIOUploadManager.skipDueToEncodeFailure(job) }
@@ -380,7 +387,10 @@ class EncodingQueue: ObservableObject {
                 do {
                     try process.run()
                 } catch {
-                    finishFailed(error.localizedDescription)
+                    finishFailed(
+                        error.localizedDescription,
+                        log: EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: nil, launchError: error.localizedDescription, stderr: "")
+                    )
                     return
                 }
                 process.waitUntilExit()
@@ -389,7 +399,10 @@ class EncodingQueue: ObservableObject {
 
                 guard process.terminationStatus == 0 else {
                     let tail = EncodingQueue.lastLines(capturedStderr, count: 3)
-                    finishFailed(tail.isEmpty ? "Exit code \(process.terminationStatus)" : tail)
+                    finishFailed(
+                        tail.isEmpty ? "Exit code \(process.terminationStatus)" : tail,
+                        log: EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: process.terminationStatus, launchError: nil, stderr: capturedStderr)
+                    )
                     return
                 }
 
@@ -511,7 +524,9 @@ class EncodingQueue: ObservableObject {
             } catch {
                 // Most likely cause: the whisper-env venv hasn't been set up
                 // yet on this machine — see WhisperSetup.
+                let log = EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: nil, launchError: error.localizedDescription, stderr: "")
                 DispatchQueue.main.async {
+                    job.failureLog = log
                     job.status = .failed("Couldn't launch transcription environment — select Transcribe SRTs and choose Set Up… to install it (\(error.localizedDescription))")
                 }
                 completion()
@@ -528,6 +543,7 @@ class EncodingQueue: ObservableObject {
                     if job.frameIOUploadEnabled { self.frameIOUploadManager.enqueue(job) }
                 } else {
                     let tail = EncodingQueue.lastLines(capturedStderr, count: 3)
+                    job.failureLog = EncodingQueue.makeFailureLog(job: job, process: process, exitStatus: process.terminationStatus, launchError: nil, stderr: capturedStderr)
                     job.status = .failed(tail.isEmpty ? "Exit code \(process.terminationStatus)" : tail)
                 }
                 completion()
@@ -650,6 +666,55 @@ class EncodingQueue: ObservableObject {
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             return queue.sync { output }
         }
+    }
+
+    // The text behind a failed job's "Copy full log" button: enough context to
+    // diagnose a failure remotely (what ran, on what, where, with what result)
+    // followed by the tool's complete stderr. ffmpeg's stats lines end in a
+    // carriage return rather than a newline, so those are turned into real
+    // line breaks; a pathologically long log keeps its start (banner, build
+    // info) and its end (the failure) and drops the middle.
+    private static func makeFailureLog(job: EncodingJob, process: Process, exitStatus: Int32?, launchError: String?, stderr: String) -> String {
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+
+        func shellQuoted(_ s: String) -> String {
+            let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./-_")
+            if !s.isEmpty, s.unicodeScalars.allSatisfy({ safe.contains($0) }) { return s }
+            return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        let executable = process.executableURL?.path ?? "(unknown)"
+        let command = ([executable] + (process.arguments ?? [])).map(shellQuoted).joined(separator: " ")
+
+        var lines = [
+            "Transcoda \(AppVersion.current) (\(arch)) — failed job log",
+            "macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Preset: \(job.preset.name)",
+            "Input: \(job.inputURL.path)",
+            "Output: \(job.outputURL.path)",
+            "Command: \(command)",
+        ]
+        if let launchError {
+            lines.append("Result: couldn't launch — \(launchError)")
+        } else if let exitStatus {
+            lines.append("Result: exited with status \(exitStatus)")
+        }
+        lines.append("")
+        lines.append("----- stderr -----")
+
+        var body = stderr
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let maxChars = 100_000
+        if body.count > maxChars {
+            body = String(body.prefix(20_000)) + "\n[… log truncated …]\n" + String(body.suffix(80_000))
+        }
+        lines.append(body.isEmpty ? "(no output)" : body)
+        return lines.joined(separator: "\n")
     }
 
     // Verbose subprocess stderr (banner/info/warnings) usually has the actual

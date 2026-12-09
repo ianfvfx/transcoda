@@ -38,6 +38,13 @@ class EncodingJob: ObservableObject, Identifiable {
     // size. nil for every other kind of job.
     @Published var statusDetail: String? = nil
 
+    // Everything needed to diagnose a failed ffmpeg/transcription run — the
+    // exact command line plus its full stderr — for the "Copy full log"
+    // button. The row's own failure text only shows the last few lines, which
+    // is often just ffmpeg's closing summary rather than the actual cause.
+    // nil unless the job failed after launching (or trying to launch) a tool.
+    @Published var failureLog: String? = nil
+
     // Fetched once via ffprobe right after the job is queued (see EncodingQueue.add),
     // independent of preset/settings — used to estimate output file size before
     // encoding starts.
@@ -70,6 +77,11 @@ class EncodingJob: ObservableObject, Identifiable {
     // one-off per-session choice, not a reusable encode setting (unlike Mute/
     // Timecode Track, which are genuinely part of the preset).
     var soundlayAudioURL: URL?
+
+    // A hand-edited ffmpeg command (with per-file placeholders) that replaces
+    // the settings-generated one — stamped at encode time like the fields
+    // above. Session-only: never part of a saved Preset.
+    var commandOverride: String?
 
     init(inputURL: URL, sourceRelativeDirectory: String? = nil) {
         self.inputURL = inputURL

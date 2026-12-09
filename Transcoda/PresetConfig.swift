@@ -27,9 +27,16 @@ enum PresetConfig {
         probe.standardError  = Pipe()
         try? probe.run()
         probe.waitUntilExit()
+        // Only the first non-empty line: every caller wants a single value for
+        // the first video stream. Newer ffprobe builds list a stream a second
+        // time when it belongs to a stream group (e.g. a QuickTime with a
+        // timecode "Track Reference"), so the raw output can be "progressive\n
+        // progressive" — which must still read as "progressive".
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (out?.isEmpty == false) ? out : nil
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        return out
     }
 
     // MARK: - Field-order detection
@@ -359,9 +366,15 @@ enum PresetConfig {
     // ffprobe. Pass nil for preview/display purposes (no real file to probe yet) —
     // `.autoDetect` is then treated as non-interlaced for display only.
 
-    static func arguments(preset: Preset, inputURL: URL?, input: String, output: String, soundlayAudioURL: URL? = nil) -> [String] {
+    static func arguments(preset: Preset, inputURL: URL?, input: String, output: String, soundlayAudioURL: URL? = nil, commandOverride: String? = nil) -> [String] {
         switch preset.kind {
         case .structured(let settings):
+            // A hand-edited command (see commandTemplate) replaces the generated
+            // one for real encodes; the per-file placeholders in it are resolved
+            // against this specific file.
+            if let commandOverride, let inputURL {
+                return resolveCommandOverride(commandOverride, settings: settings, inputURL: inputURL, input: input, output: output, soundlayAudioURL: soundlayAudioURL)
+            }
             return structuredArguments(settings: settings, inputURL: inputURL, input: input, output: output, soundlayAudioURL: soundlayAudioURL)
         case .advanced(let rawTemplate):
             return tokenize(rawTemplate, input: input, output: output)
@@ -398,13 +411,20 @@ enum PresetConfig {
         return "ffmpeg " + args.joined(separator: " ")
     }
 
-    private static func structuredArguments(settings: StructuredSettings, inputURL: URL?, input: String, output: String, soundlayAudioURL: URL? = nil) -> [String] {
-        let interlaced: Bool
+    private static func isInterlaced(settings: StructuredSettings, inputURL: URL?) -> Bool {
         switch settings.scan {
-        case .interlacedTFF: interlaced = true
-        case .progressive:   interlaced = false
-        case .autoDetect:    interlaced = inputURL.map { !isProgressive($0) } ?? false
+        case .interlacedTFF: return true
+        case .progressive:   return false
+        case .autoDetect:    return inputURL.map { !isProgressive($0) } ?? false
         }
+    }
+
+    // `templateMode` builds the editable command shown for "Edit": the values
+    // that differ per file (filter chain, scan flags, bitrate, shifted
+    // timecode, Soundlay mapping) appear as {placeholders} instead of values,
+    // and -progress is left out (resolveCommandOverride adds it back).
+    private static func structuredArguments(settings: StructuredSettings, inputURL: URL?, input: String, output: String, soundlayAudioURL: URL? = nil, templateMode: Bool = false) -> [String] {
+        let interlaced = isInterlaced(settings: settings, inputURL: inputURL)
 
         var args = ["-y"]
         let trimmedStart = settings.trimStartSeconds.trimmingCharacters(in: .whitespaces)
@@ -436,20 +456,13 @@ enum PresetConfig {
             }
         }
 
-        var vfFilters = [String]()
-        if interlaced { vfFilters.append("setfield=tff") }
-        if let res = customResolutionValue(settings) ?? settings.resolution.ffmpegValue {
-            vfFilters.append("scale=\(res)")
-            // Without this, the output can carry over aspect-ratio metadata
-            // from the source that no longer matches the new pixel dimensions
-            // (e.g. scaling 1920x1080 -> 1920x540 but the file still reports
-            // a 16:9 display aspect ratio instead of the correct 32:9) —
-            // setsar=1 forces square pixels so DAR is derived from the actual
-            // output dimensions instead.
-            vfFilters.append("setsar=1")
+        let vfChain = vfFilterChain(settings: settings, interlaced: interlaced)
+        if templateMode {
+            args += ["-vf", "{vf}", "{scan_flags}"]
+        } else {
+            if !vfChain.isEmpty { args += ["-vf", vfChain] }
+            if interlaced { args += ["-flags", "+ildct+ilme"] }
         }
-        if !vfFilters.isEmpty { args += ["-vf", vfFilters.joined(separator: ",")] }
-        if interlaced { args += ["-flags", "+ildct+ilme"] }
         let effectiveFramerate = customFramerateValue(settings) ?? settings.framerate.ffmpegValue
         if let fr = effectiveFramerate { args += ["-r", fr] }
 
@@ -457,7 +470,7 @@ enum PresetConfig {
         // audioArguments(for:) below, which only picks codec/bitrate/etc. and
         // knows nothing about where the samples come from.
         if let soundlayAudioURL {
-            args += soundlayFilterAndMapArguments(soundlayAudioURL: soundlayAudioURL, inputURL: inputURL)
+            args += templateMode ? ["{soundlay_map}"] : soundlayFilterAndMapArguments(soundlayAudioURL: soundlayAudioURL, inputURL: inputURL)
         } else if needsExplicitMapping, !settings.muted {
             // Timecode-off only, no soundlay — map the source's own audio
             // explicitly (mirrors the video map above); "?" tolerates a
@@ -486,7 +499,7 @@ enum PresetConfig {
             // the preview (inputURL == nil, no specific file in play) needs the
             // placeholder.
             let isMaxSizePreview = inputURL == nil && !settings.maxFileSizeMB.trimmingCharacters(in: .whitespaces).isEmpty
-            let br = isMaxSizePreview ? "<calculated>" : effectiveBitrateMbps(settings.bitrateMbps) + "M"
+            let br = templateMode ? "{bitrate}" : (isMaxSizePreview ? "<calculated>" : effectiveBitrateMbps(settings.bitrateMbps) + "M")
             args += [
                 "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-level:v", "4.1",
                 "-b:v", br, "-maxrate", br, "-bufsize", br,
@@ -508,6 +521,12 @@ enum PresetConfig {
             args += ["-f", "mov"]
         }
 
+        if templateMode {
+            if settings.includeTimecodeTrack, let trimValue, trimValue > 0 { args.append("{timecode}") }
+            args.append(output)
+            return args
+        }
+
         if settings.includeTimecodeTrack, let trimValue, trimValue > 0, let inputURL {
             if let newTC = shiftedTimecode(inputURL: inputURL, trimSeconds: trimValue, framerateOverride: effectiveFramerate) {
                 args += ["-timecode", newTC]
@@ -516,6 +535,119 @@ enum PresetConfig {
 
         args += ["-progress", "pipe:1", output]
         return args
+    }
+
+    // The -vf chain for one file: field-order tag (interlaced only), then
+    // scale + setsar when a resolution is set. Empty when nothing applies.
+    private static func vfFilterChain(settings: StructuredSettings, interlaced: Bool) -> String {
+        var vfFilters = [String]()
+        if interlaced { vfFilters.append("setfield=tff") }
+        if let res = customResolutionValue(settings) ?? settings.resolution.ffmpegValue {
+            vfFilters.append("scale=\(res)")
+            // Without this, the output can carry over aspect-ratio metadata
+            // from the source that no longer matches the new pixel dimensions
+            // (e.g. scaling 1920x1080 -> 1920x540 but the file still reports
+            // a 16:9 display aspect ratio instead of the correct 32:9) —
+            // setsar=1 forces square pixels so DAR is derived from the actual
+            // output dimensions instead.
+            vfFilters.append("setsar=1")
+        }
+        return vfFilters.joined(separator: ",")
+    }
+
+    // MARK: - Editable command (per-file placeholders)
+    //
+    // "Edit" on the FFmpeg Parameters box starts from this text. Everything in
+    // it is literal except the placeholders, which are filled in separately for
+    // each file at encode time (see resolveCommandOverride):
+    //   {input} {output}  that file's paths
+    //   {bitrate}         e.g. 18M — fixed, or calculated from Max File Size
+    //   {vf}              that file's -vf chain (empty → the whole -vf is dropped)
+    //   {scan_flags}      -flags +ildct+ilme for an interlaced file, else nothing
+    //   {timecode}        the shifted -timecode when Trim Start is used, else nothing
+    //   {soundlay_map}    Soundlay's end-aligned audio mapping
+    // nil for anything that isn't a structured preset.
+    static func commandTemplate(for preset: Preset, soundlayAudioURL: URL? = nil) -> String? {
+        guard case .structured(let settings) = preset.kind else { return nil }
+        let args = structuredArguments(settings: settings, inputURL: nil, input: "{input}", output: "{output}", soundlayAudioURL: soundlayAudioURL, templateMode: true)
+        return args.map { arg in
+            arg.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" }) ? "\"\(arg)\"" : arg
+        }.joined(separator: " ")
+    }
+
+    // Quote-aware split (single or double quotes). Curly quotes and em dashes
+    // that macOS text substitution may have typed are put back to plain ones.
+    static func splitCommand(_ text: String) -> [String] {
+        let plain = text
+            .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
+            .replacingOccurrences(of: "\u{2018}", with: "'").replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2014}", with: "--")
+        var tokens = [String]()
+        var current = ""
+        var quote: Character?
+        var inToken = false
+        for ch in plain {
+            if let q = quote {
+                if ch == q { quote = nil } else { current.append(ch) }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+                inToken = true
+            } else if ch.isWhitespace {
+                if inToken { tokens.append(current); current = ""; inToken = false }
+            } else {
+                current.append(ch)
+                inToken = true
+            }
+        }
+        if inToken { tokens.append(current) }
+        return tokens.filter { $0 != "\\" }   // line-continuation backslashes
+    }
+
+    // Turns an edited command into ffmpeg arguments for one specific file.
+    private static func resolveCommandOverride(_ template: String, settings: StructuredSettings, inputURL: URL, input: String, output: String, soundlayAudioURL: URL?) -> [String] {
+        let interlaced = isInterlaced(settings: settings, inputURL: inputURL)
+        let vf = vfFilterChain(settings: settings, interlaced: interlaced)
+        let scanFlags = interlaced ? ["-flags", "+ildct+ilme"] : []
+        let bitrate = effectiveBitrateMbps(settings.bitrateMbps) + "M"
+
+        var timecode = [String]()
+        if settings.includeTimecodeTrack,
+           let trim = Double(settings.trimStartSeconds.trimmingCharacters(in: .whitespaces)), trim > 0,
+           let tc = shiftedTimecode(inputURL: inputURL, trimSeconds: trim, framerateOverride: customFramerateValue(settings) ?? settings.framerate.ffmpegValue) {
+            timecode = ["-timecode", tc]
+        }
+        let soundlayMap = soundlayAudioURL.map { soundlayFilterAndMapArguments(soundlayAudioURL: $0, inputURL: inputURL) } ?? []
+
+        let tokens = splitCommand(template)
+        var out = [String]()
+        for token in tokens {
+            switch token {
+            case "{scan_flags}":   out += scanFlags
+            case "{timecode}":     out += timecode
+            case "{soundlay_map}": out += soundlayMap
+            default:
+                var t = token
+                    .replacingOccurrences(of: "{input}", with: input)
+                    .replacingOccurrences(of: "{output}", with: output)
+                    .replacingOccurrences(of: "{bitrate}", with: bitrate)
+                if token.contains("{vf}") {
+                    t = t.replacingOccurrences(of: "{vf}", with: vf)
+                    while t.contains(",,") { t = t.replacingOccurrences(of: ",,", with: ",") }
+                    t = t.trimmingCharacters(in: CharacterSet(charactersIn: ","))
+                    // Nothing left for the flag to apply to (e.g. -vf {vf} on a
+                    // progressive file with no resize) — drop the flag too.
+                    if t.isEmpty, let last = out.last, last.hasPrefix("-") {
+                        out.removeLast()
+                        continue
+                    }
+                }
+                out.append(t)
+            }
+        }
+        // Progress reporting drives the progress bar; it's a global option, so
+        // it can go first whatever the user's text looks like.
+        if !out.contains("-progress") { out = ["-progress", "pipe:1"] + out }
+        return out
     }
 
     // MARK: - Soundlay audio mapping

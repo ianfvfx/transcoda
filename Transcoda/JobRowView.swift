@@ -9,6 +9,7 @@ struct JobRowView: View {
     @State private var vidCheckerAlerts: [VidCheckerAlert] = []
     @State private var vidCheckerAlertsLoading = false
     @State private var vidCheckerAlertsError: String?
+    @State private var failureLogCopied = false
 
     // Only a finished Vidchecker job (pass or fail) has a task worth looking
     // up — nothing to show yet while waiting/checking.
@@ -106,6 +107,22 @@ struct JobRowView: View {
                     .tint(progressTint)
                     .animation(.easeInOut(duration: 0.3), value: job.progress)
             }
+
+            if case .failed = job.status, let log = job.failureLog {
+                HStack {
+                    Spacer()
+                    Button {
+                        copyFailureLog(log)
+                    } label: {
+                        Label(failureLogCopied ? "Copied" : "Copy full log",
+                              systemImage: failureLogCopied ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Copy the full ffmpeg command and error output to the clipboard")
+                }
+            }
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 10)
@@ -168,6 +185,13 @@ struct JobRowView: View {
         case .failed:   return Color.red.opacity(0.08)
         default:        return Color(NSColor.controlBackgroundColor)
         }
+    }
+
+    private func copyFailureLog(_ log: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(log, forType: .string)
+        failureLogCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { failureLogCopied = false }
     }
 
     // MARK: - Frame.io upload status
